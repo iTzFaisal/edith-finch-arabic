@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import images  # noqa: E402
 import uepak  # noqa: E402
 from arfont import load_fonts  # noqa: E402
 from gametext import PAK, X, all_texts, unpack  # noqa: E402
@@ -22,6 +23,9 @@ ARABIC = re.compile("[\u0600-\u06ff]")
 MODES = {None: FIT, "#ESizingPanelMode::SPM_OnlyShrinkToFit": SHRINK, "#ESizingPanelMode::SPM_WrapOnly": WRAP}
 HAL = {None: "left", "#EHTA_Center": "center", "#EHTA_Right": "right"}
 VAL = {None: "top", "#EVRTA_TextBottom": "bottom", "#EVRTA_TextCenter": "center"}
+LEAD = {"house_nameplate_": 0.2}  # extra line distance (em): dots under the name touch the dates
+# title: common right edge, and room between the hamza of the 2nd line and the dots of the 3rd (font units)
+OFFSET = {"menus_logo_finch": (-41, -23), "menus_logo_edith": (16, 0), "menus_logo_whatremainsof": (112, 22)}
 LOADER = "finchgame/config/defaultglyphloader.ini"
 
 
@@ -69,10 +73,19 @@ def arabize(t, font, ar, scales):
     if hal == "left" and t.pos:
         # keep the block where the English one is seen: same right edge
         right = max(p[1] for p in t.pos) * old + 0.25 * font.em * old
+        if "journal" in t.id:  # the handwritten page ends at the panel's edge
+            right -= 0.3 * font.em * old
+    panel = s["BoundingPanelSize"]
+    if right and max(p[2] for p in t.pos) - min(p[2] for p in t.pos) > font.adv:
+        # several English lines: wrap where they wrapped, the panel is often wider than the page behind it
+        panel = (min(panel[0], right), panel[1])
     gap = s["GlyphSpacing"][1] if "GlyphSpacing" in s else 20.0
+    gap += font.cfg.get("lead", 0) * font.em + sum(v for k, v in LEAD.items() if re.match(k, t.id)) * font.em
     # FIT panels grow short texts: don't let Arabic become much bigger than the English was
-    txt, pos, scale = layout(font, ar, s["BoundingPanelSize"], mode, hal, VAL[s.get("VerticalAlignment")], gap,
+    txt, pos, scale = layout(font, ar, panel, mode, hal, VAL[s.get("VerticalAlignment")], gap,
                              max_scale=old * 1.15 if mode == FIT else None, right_edge=right)
+    if t.id in OFFSET:
+        pos = [(x + OFFSET[t.id][0], z + OFFSET[t.id][1]) for x, z in pos]
     if mode != WRAP and old > 0:
         scales.append((scale / old, t.id, ar))
     prop(t, "TextString").value = FStr(txt)
@@ -129,6 +142,7 @@ def main():
         if fo.clusters:
             fo.build(files)
         print(f"  {n}: {len(fo.clusters)} Arabic glyphs ({fo.cfg['file']})")
+    images.build(files)
     files[LOADER] = loader(fonts, latin)
     if a.text is None and not a.only:
         miss = [k for k in en if k not in ar]
