@@ -91,11 +91,13 @@ class Package:
         self.header_size, = U("<i", b, 24)
         assert self.header_size == len(b)
         folder, o = rfstr(b, 28)
+        self.sum_pos = o  # package flags, name count, name offset, ...
         self.flags, self.ncount, self.noff, _, _, self.ecount, self.eoff, self.icount, self.ioff, self.doff = \
             U("<I9i", b, o)
         o += 40 + 4 + 4 + 4 + 4  # string asset refs (count, offset), searchable names, thumbnails
         o += 16
         ng, = U("<i", b, o)
+        self.gen_pos = o + 4 + 8 * (ng - 1)
         o += 4 + 8 * ng
         for _ in range(2):
             o += 10
@@ -103,14 +105,17 @@ class Package:
         o += 8  # compression flags, chunks
         o += 4 + 4  # package source, additional packages
         self.areg_off, = U("<i", b, o)
-        self.bulk_pos = o + 4
+        self.areg_pos, self.bulk_pos = o, o + 4
         self.bulk_off, = U("<q", b, o + 4)
-        self.names = []
+        self.names, self.hashes = [], []
         o = self.noff
         for _ in range(self.ncount):
             s, o = rfstr(b, o)
             self.names.append(str(s))
+            self.hashes.append(b[o:o + 4])
             o += 4
+        self.names_end = o
+        self.added = []
         self.imports = []
         for i in range(self.icount):
             cp, cpn, cn, cnn, outer, on, onn = U("<7i", b, self.ioff + 28 * i)
@@ -280,24 +285,60 @@ class Package:
     def set_props(self, e, props, tail):
         self.new[e["idx"]] = self.write_props(props) + tail
 
-    def save(self, path):
-        """rebuild with self.new exports; every later offset (exports, bulk data) moves"""
+    def add_name(self, name, hashes):
+        """append to the name table (hashes: the 4 bytes stored behind the same name in another package)"""
+        if name not in self.names:
+            self.names.append(name)
+            self.hashes.append(hashes)
+            self.added.append(wfstr(FStr(name)) + hashes)
+        return self.names.index(name)
+
+    def rename_export(self, e, num):
+        """FName number of an export (glyph_36 -> glyph_<num>)"""
+        self.renames = getattr(self, "renames", {})
+        self.renames[e["pos"] + 20] = num + 1
+
+    def tobytes(self):
+        """rebuild with self.new exports and added names; every later offset moves -> (header, uexp)"""
         head = bytearray(self.head)
+        for pos, v in getattr(self, "renames", {}).items():
+            struct.pack_into("<i", head, pos, v)
+        ins = b"".join(self.added)
+        k = len(ins)
+        size = self.header_size + k
         out, pos = bytearray(), 0
         for e in sorted(self.exports, key=lambda e: e["off"]):
             o = e["off"] - self.header_size
             assert o >= pos, "overlapping exports"
             out += self.uexp[pos:o]
             d = self.new.get(e["idx"], self.uexp[o:o + e["size"]])
-            struct.pack_into("<qq", head, e["pos"] + 28, len(d), self.header_size + len(out))
+            struct.pack_into("<qq", head, e["pos"] + 28, len(d), size + len(out))
             out += d
             pos = o + e["size"]
         out += self.uexp[pos:]
-        struct.pack_into("<q", head, self.bulk_pos, self.bulk_off + len(out) - len(self.uexp))
+        struct.pack_into("<q", head, self.bulk_pos, self.bulk_off + k + len(out) - len(self.uexp))
+        if k:
+            n = len(self.names)
+            struct.pack_into("<i", head, 24, size)
+            struct.pack_into("<i", head, self.sum_pos + 4, n)
+            struct.pack_into("<i", head, self.gen_pos + 4, n)
+            # gatherable, export, import, depends, string asset refs, searchable names, thumbnails; asset registry,
+            # world tile info, preload dependencies
+            for q in [self.sum_pos + x for x in (16, 24, 32, 36, 44, 48, 52)] + [self.areg_pos, self.bulk_pos + 8,
+                                                                                 self.bulk_pos + 20]:
+                v, = U("<i", head, q)
+                if v > 0:
+                    assert v >= self.names_end, (self.path, q, v)
+                    struct.pack_into("<i", head, q, v + k)
+            head[self.names_end:self.names_end] = ins
+        return bytes(head), bytes(out)
+
+    def save(self, path):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(head)
-        path.with_suffix(".uexp").write_bytes(out)
+        h, x = self.tobytes()
+        path.write_bytes(h)
+        path.with_suffix(".uexp").write_bytes(x)
 
     # --- readable form
     def show(self, v, t=None, extra=b""):

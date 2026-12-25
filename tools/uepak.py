@@ -91,7 +91,7 @@ class Pak:
         return d
 
 
-def build(files, out, version=5):
+def build(files, out, version=5, compress=False):
     """files: {path relative to the mount: bytes}"""
     index = [fstring("../../../"), struct.pack("<i", len(files))]
     out = Path(out)
@@ -99,9 +99,22 @@ def build(files, out, version=5):
     with open(out, "wb") as f:
         for name in sorted(files):
             d = files[name]
-            tail = struct.pack("<qqi", len(d), len(d), 0) + hashlib.sha1(d).digest() + struct.pack("<BI", 0, 0)
+            blocks = [zlib.compress(d[i:i + BLOCK], 9) for i in range(0, len(d), BLOCK)] if compress else []
+            if blocks and sum(map(len, blocks)) < 0.95 * len(d):
+                head = 53 + 4 + 16 * len(blocks)
+                table, o = b"", head
+                for z in blocks:
+                    table += struct.pack("<qq", o, o + len(z))
+                    o += len(z)
+                body = b"".join(blocks)
+                bsize = BLOCK if len(blocks) > 1 else len(d)
+                tail = (struct.pack("<qqi", len(body), len(d), 1) + hashlib.sha1(body).digest()
+                        + struct.pack("<i", len(blocks)) + table + struct.pack("<BI", 0, bsize))
+            else:
+                body = d
+                tail = struct.pack("<qqi", len(d), len(d), 0) + hashlib.sha1(d).digest() + struct.pack("<BI", 0, 0)
             index.append(fstring(name) + struct.pack("<q", f.tell()) + tail)
-            f.write(struct.pack("<q", 0) + tail + d)
+            f.write(struct.pack("<q", 0) + tail + body)
         idx = b"".join(index)
         ioff = f.tell()
         f.write(idx + struct.pack("<IIqq", MAGIC, version, ioff, len(idx)) + hashlib.sha1(idx).digest())

@@ -1,0 +1,10 @@
+{
+  "texgyreschola": {"file": "NotoNaskhArabic.ttf", "wght": 600, "alef": 1.1},
+  "architectsdaughter": {"file": "PlaypenSansArabic.ttf", "wght": 400, "alef": 1.1},
+  "lehand": {"file": "Marhey.ttf", "wght": 300, "alef": 1.1},
+  "lstkclarendonbold": {"file": "Lalezar.ttf", "alef": 1.1},
+  "alteregobb_reg": {"file": "Lemonada.ttf", "wght": 600, "alef": 1.15},
+  "faracohand": {"file": "ArefRuqaa-Regular.ttf", "alef": 1.15},
+  "fgerinelizabeth": {"file": "Mirza-Medium.ttf", "alef": 1.1},
+  "neverletgo": {"file": "Katibeh.ttf", "alef": 1.15}
+}
