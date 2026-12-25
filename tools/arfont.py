@@ -180,6 +180,9 @@ def fset(p, x):
     p.value = struct.pack("<f", x)
 
 
+SOURCES = {}
+
+
 class ArFont:
     """one game mesh font + the Arabic face that extends it"""
 
@@ -404,6 +407,8 @@ class ArFont:
         m.rename_export(e, num)
         head, body = m.tobytes()
         rel = f"finchgame/content/common/fonts/mesh/{self.dir.rsplit('/', 1)[1].lower()}/glyph_{num}"
+        for ext in (".uasset", ".uexp"):  # make_patches.py diffs against this original glyph
+            SOURCES[rel + ext] = src.with_suffix(ext).relative_to("work/x").as_posix()
         return {rel + ".uasset": head, rel + ".uexp": body}
 
 

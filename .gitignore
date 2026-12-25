@@ -37,3 +37,6 @@ Thumbs.db
 
 # announcement draft: local only, never commit
 REDDIT_POST.md
+
+# binary patches are part of the source (installer/install.py reads them)
+!patches/pack.zip

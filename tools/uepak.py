@@ -56,7 +56,7 @@ class Entry:
 
 class Pak:
     def __init__(self, path):
-        self.f = open(path, "rb")
+        self.f = path if hasattr(path, "read") else open(path, "rb")
         self.f.seek(-44, 2)
         magic, self.version, ioff, isize = struct.unpack("<IIqq", self.f.read(24))
         sha = self.f.read(20)

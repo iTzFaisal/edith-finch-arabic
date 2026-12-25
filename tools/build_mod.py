@@ -13,17 +13,19 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import images  # noqa: E402
 import uepak  # noqa: E402
+import arfont  # noqa: E402
 from arfont import load_fonts  # noqa: E402
 from gametext import PAK, X, all_texts, unpack  # noqa: E402
 from textlayout import FIT, SHRINK, WRAP, layout  # noqa: E402
 from uasset import FStr, Package, Prop  # noqa: E402
 
 OUT = Path("dist/iTzFaisal-Arabic/romfs/FinchGame/Content/Paks/FinchGame-Switch_P.pak")
+SOURCES = Path("work/sources.json")  # new file -> the original it was derived from
 ARABIC = re.compile("[\u0600-\u06ff]")
 MODES = {None: FIT, "#ESizingPanelMode::SPM_OnlyShrinkToFit": SHRINK, "#ESizingPanelMode::SPM_WrapOnly": WRAP}
 HAL = {None: "left", "#EHTA_Center": "center", "#EHTA_Right": "right"}
 VAL = {None: "top", "#EVRTA_TextBottom": "bottom", "#EVRTA_TextCenter": "center"}
-LEAD = {"house_nameplate_": 0.2}  # extra line distance (em): dots under the name touch the dates
+LEAD = {"house_nameplate_": 0.2, "house_memento_viewmaster": 0.1, "(swingset|bathtub)_storyobject": 0.12}  # extra line distance (em): dots under the name touch the dates
 # title: common right edge, and room between the hamza of the 2nd line and the dots of the 3rd (font units)
 OFFSET = {"menus_logo_finch": (-41, -23), "menus_logo_edith": (16, 0), "menus_logo_whatremainsof": (112, 22)}
 LOADER = "finchgame/config/defaultglyphloader.ini"
@@ -74,7 +76,7 @@ def arabize(t, font, ar, scales):
         # keep the block where the English one is seen: same right edge
         right = max(p[1] for p in t.pos) * old + 0.25 * font.em * old
         if "journal" in t.id:  # the handwritten page ends at the panel's edge
-            right -= 0.3 * font.em * old
+            right -= (1.0 if "page_2" in t.id else 0.3) * font.em * old
     panel = s["BoundingPanelSize"]
     if right and max(p[2] for p in t.pos) - min(p[2] for p in t.pos) > font.adv:
         # several English lines: wrap where they wrapped, the panel is often wider than the page behind it
@@ -151,6 +153,7 @@ def main():
     print("texts:", len(done), "scale vs English: min", [(round(s, 2), i) for s, i, _ in scales[:12]])
     if OUT.exists():
         OUT.unlink()
+    SOURCES.write_text(json.dumps(arfont.SOURCES), encoding="utf-8")
     uepak.build(files, OUT, compress=True)
     print(OUT, len(files), "files", OUT.stat().st_size // 1024, "KB (raw", sum(map(len, files.values())) // 1024, "KB)")
 

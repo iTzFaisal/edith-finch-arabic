@@ -1,0 +1,310 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["pycryptodome>=3.20", "cryptography>=42", "bsdiff4>=1.2"]
+# ///
+"""iTzFaisal-Arabic - What Remains of Edith Finch Arabic translation installer.
+
+Double-click it. It finds Eden (or another yuzu-family emulator), your keys and your copy of the game
+(NSP, game card XCI, or a game installed in the emulator's NAND), then installs the mod "iTzFaisal-Arabic".
+No game files are distributed: the mod is built from your own copy.
+
+Advanced:
+  install.py [NSP / XCI or folder ...]   extra places to look for the game
+  --romfs DIR      use a RomFS you dumped yourself (Eden: right-click > Dump RomFS) instead
+  --emu-dir DIR    emulator user folder (default: auto, e.g. %APPDATA%\\eden or a portable "user" folder)
+  --keys FILE      prod.keys (default: <emulator>/keys/prod.keys)
+  --out DIR        mod folder (default: <emulator>/load/010038900DFE0000/iTzFaisal-Arabic)
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+import zipfile
+from pathlib import Path
+
+FROZEN = getattr(sys, "frozen", False)
+HERE = Path(sys.executable if FROZEN else __file__).resolve().parent
+BUNDLE = Path(getattr(sys, "_MEIPASS", HERE))
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "tools"))  # switchfs.py, uepak.py (bundled by PyInstaller when frozen)
+
+MOD_NAME = "iTzFaisal-Arabic"
+GAME = "What Remains of Edith Finch"
+TITLE_ID = "010038900DFE0000"
+GAME_PAK = "FinchGame/Content/Paks/FinchGame-Switch.pak"
+MOD_PAK = "FinchGame/Content/Paks/FinchGame-Switch_P.pak"
+TITLE_ID_INT = int(TITLE_ID, 16)
+WANT_IDS = {TITLE_ID_INT, TITLE_ID_INT | 0x800}  # base game, update
+EMULATORS = ["eden", "citron", "sudachi", "suyu", "torzu", "yuzu"]
+
+
+class Fail(Exception):
+    pass
+
+
+def resource(rel):
+    for base in (BUNDLE, HERE, HERE.parent, REPO):
+        p = base / rel
+        if p.exists():
+            return p
+    raise Fail(f'data file "{rel}" is missing - re-download the mod.')
+
+
+def manifest():
+    return json.loads(resource("patches/manifest.json").read_text(encoding="utf-8"))
+
+
+# ------------------------------------------------------------------ emulator discovery
+def emulator_dirs(explicit=None):
+    cands = []
+    if explicit:
+        cands.append(Path(explicit))
+    cands += [HERE / "user", Path.cwd() / "user"]  # portable installs
+    base = os.environ.get("APPDATA")
+    roots = [Path(base)] if base else []
+    roots += [Path.home() / ".local" / "share", Path.home() / "Library" / "Application Support"]
+    for root in roots:
+        cands += [root / e for e in EMULATORS]
+    seen, out = set(), []
+    for c in cands:
+        if (c / "keys" / "prod.keys").exists() and c.resolve() not in seen:
+            seen.add(c.resolve())
+            out.append(c)
+    return out
+
+
+def config_text(emu):
+    cfg = emu / "config" / "qt-config.ini"
+    return cfg.read_text(encoding="utf-8", errors="replace") if cfg.exists() else ""
+
+
+def game_dirs(emu):
+    text = config_text(emu)
+    dirs = []
+    deep = dict(re.findall(r"^Paths\\gamedirs\\(\d+)\\deep_scan=(\w+)", text, re.M))
+    for idx, path in re.findall(r"^Paths\\gamedirs\\(\d+)\\path=(.+)$", text, re.M):
+        path = path.strip().strip('"')
+        if path in ("SDMC", "UserNAND", "SysNAND"):
+            continue
+        dirs.append((Path(path), deep.get(idx, "false") == "true"))
+    return dirs
+
+
+def load_dir(emu):
+    """the emulator's mod folder (a custom load_directory in qt-config.ini wins)"""
+    m = re.search(r"^load_directory=(.+)$", config_text(emu), re.M)
+    if m and m.group(1).strip():
+        return Path(m.group(1).strip().strip('"'))
+    return emu / "load"
+
+
+def iter_games(places):
+    seen = set()
+    for place, deep in places:
+        if place.is_file() and place.suffix.lower() in (".nsp", ".xci"):
+            files = [place]
+        elif place.is_dir():
+            pats = ("*.nsp", "*.xci")
+            files = [f for p in pats for f in (place.rglob(p) if deep else place.glob(p))]
+        else:
+            continue
+        for f in files:
+            try:
+                key = f.resolve()
+            except OSError:
+                continue
+            if key not in seen:
+                seen.add(key)
+                yield f
+
+
+def iter_nand_ncas(emu):
+    reg = emu / "nand" / "user" / "Contents" / "registered"
+    if reg.is_dir():
+        for p in reg.rglob("*.nca"):
+            if not p.name.endswith(".cnmt.nca"):
+                yield p
+
+
+def find_game(emu, keys_path, extra_places, log):
+    """Return (base_nca, [update_ncas]) for the game, with content keys applied."""
+    import switchfs
+    keys = switchfs.load_keys(keys_path)
+    if "header_key" not in keys:
+        raise Fail(f"{keys_path} has no header_key - dump fresh keys from your console.")
+    key_files = [keys_path.parent / "title.keys", keys_path.parent / "title.keys_autogenerated"]
+    title_keys = switchfs.load_title_keys(key_files, keys)
+
+    base, updates = None, []
+
+    def consider(nca, *tables):
+        nonlocal base
+        if nca.title_id not in WANT_IDS or nca.content_type != switchfs.Nca.CONTENT_PROGRAM:
+            return False
+        if not switchfs.apply_title_key(nca, *tables, title_keys):
+            log(f"  (found {GAME} data but no working title key for {nca.rights_id})")
+            return False
+        if nca.is_update:
+            updates.append(nca)
+        elif base is None:
+            base = nca
+        else:
+            return False
+        return True
+
+    places = list(extra_places) + [(HERE, False), (Path.cwd(), False)]
+    if emu:
+        places += game_dirs(emu)
+    for game in iter_games(places):
+        reader = switchfs.program_ncas_in_xci if game.suffix.lower() == ".xci" else switchfs.program_ncas_in_nsp
+        try:
+            for nca, tik_keys in reader(str(game), keys):
+                if consider(nca, tik_keys):
+                    log(f"  found {'update' if nca.is_update else 'game'}: {game}")
+        except KeyError as e:
+            log(f"  (skipped {game.name}: {e})")
+        except Exception:
+            continue
+    if emu:
+        for path in iter_nand_ncas(emu):
+            try:
+                nca = switchfs.Nca(switchfs.MultiPartFile(str(path)), keys)
+            except Exception:
+                continue
+            if consider(nca):
+                log(f"  found in emulator NAND: {'update' if nca.is_update else 'game'} {path.name}")
+    return base, updates
+
+
+class RomfsFile:
+    """read-only file object over one file inside the game's RomFS (the pak is 2.4 GB: only the needed parts are read)"""
+
+    def __init__(self, romfs, rel):
+        self.romfs, (self.off, self.size), self.pos = romfs, romfs.files[rel], 0
+
+    def seek(self, pos, whence=0):
+        self.pos = pos + (0, self.pos, self.size)[whence]
+
+    def read(self, n=-1):
+        n = min(n if n >= 0 else self.size, self.size - self.pos)
+        d = self.romfs.read(self.off + self.pos, n)
+        self.pos += n
+        return bytes(d)
+
+
+def open_pak(base, folder):
+    import switchfs
+    import uepak
+    if folder:
+        p = folder / GAME_PAK
+        if not p.is_file():
+            raise Fail(f"{p} not found (is --romfs the RomFS root folder?)")
+        return uepak.Pak(p)
+    sec = switchfs.Section(base, 1)
+    romfs = switchfs.Romfs(sec.read, sec.fsh)
+    if GAME_PAK not in romfs.files:
+        raise Fail(f"{GAME_PAK} is missing in this copy of the game.")
+    return uepak.Pak(RomfsFile(romfs, GAME_PAK))
+
+
+# ------------------------------------------------------------------ build
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def rebuild(pak, log):
+    """-> {path in the pak: bytes} of the mod, every file checked"""
+    import bsdiff4
+    m = manifest()
+    orig = {}
+    log(f"Reading {len(m['sources'])} files of the game ...")
+    for name, want in m["sources"].items():
+        if name not in pak.entries:
+            raise Fail(f"{name} is missing: the mod only supports {GAME} {m['game_version']}.")
+        orig[name] = pak.read(name)
+        if sha(orig[name]) != want:
+            raise Fail(f"{name} is different: the mod only supports {GAME} {m['game_version']}.")
+    log(f"Building {len(m['files'])} Arabic files ...")
+    out = {}
+    with zipfile.ZipFile(resource("patches/pack.zip")) as z:
+        for i, (name, src, want) in enumerate(m["files"]):
+            out[name] = bsdiff4.patch(orig[src], z.read(f"{i:04d}"))
+            if sha(out[name]) != want:
+                raise Fail(f"{name} failed verification - re-download the mod.")
+    return out
+
+
+def install(pak, out, log):
+    import uepak
+    files = rebuild(pak, log)
+    stage = out.parent / (out.name + ".tmp")
+    if stage.exists():
+        shutil.rmtree(stage)
+    log("Writing the mod ...")
+    uepak.build(files, stage / "romfs" / MOD_PAK, compress=True)
+    if out.exists():
+        shutil.rmtree(out)
+    os.replace(stage, out)
+
+
+def main():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+    ap = argparse.ArgumentParser(description=f"Install {MOD_NAME} ({GAME} Arabic translation).")
+    ap.add_argument("paths", nargs="*", help="NSP / XCI files or folders to search")
+    ap.add_argument("--romfs", help="RomFS folder dumped from the game ")
+    ap.add_argument("--emu-dir")
+    ap.add_argument("--keys")
+    ap.add_argument("--out")
+    ap.add_argument("--no-pause", action="store_true")
+    args = ap.parse_args()
+    log = print
+
+    print(f"=== {MOD_NAME}: {GAME} Arabic translation / تعريب ما تبقى من إديث فينش ===\n")
+    ok = False
+    try:
+        emus = emulator_dirs(args.emu_dir)
+        emu = emus[0] if emus else None
+        if emu:
+            log(f"Emulator folder: {emu}")
+        elif not args.out:
+            raise Fail("Could not find Eden. Run Eden once with your keys installed, or use --emu-dir / --out.")
+        out = Path(args.out) if args.out else load_dir(emu) / TITLE_ID / MOD_NAME
+
+        if args.romfs:
+            pak = open_pak(None, Path(args.romfs))
+        else:
+            keys = Path(args.keys) if args.keys else (emu / "keys" / "prod.keys" if emu else None)
+            if not keys or not keys.exists():
+                raise Fail("prod.keys not found (use --keys).")
+            log(f"Looking for {GAME} ...")
+            base, _ = find_game(emu, keys, [(Path(p), True) for p in args.paths], log)
+            if not base:
+                raise Fail(f"{GAME} was not found.\n"
+                           "  Add the game's folder in Eden, or put the NSP / XCI next to this program.")
+            pak = open_pak(base, None)
+        install(pak, out, log)
+
+        print(f"\nDone! Installed to:\n  {out}\n")
+        print(f'1. In Eden, right-click {GAME} > Properties > Add-Ons: make sure "{MOD_NAME}" is checked.')
+        print("2. Start the game with the system language set to English: the Arabic replaces English.")
+        ok = True
+    except Fail as e:
+        print(f"\nERROR: {e}")
+    except MemoryError:
+        print("\nERROR: not enough memory (about 1 GB of free RAM is needed). Close other programs and try again.")
+    except Exception as e:  # unexpected
+        print(f"\nUnexpected error: {e!r}")
+    if FROZEN and not args.no_pause:
+        input("\nPress Enter to close...")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
